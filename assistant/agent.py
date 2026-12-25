@@ -9,6 +9,7 @@ Build v0.3: written in a weekend, three weeks before launch.
 # Lets this file run on Python 3.9 too, the version a Mac ships as python3.
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass, field
 from typing import Callable
 
@@ -42,12 +43,36 @@ class Request:
 class Result:
     """Everything the assistant did, so a person (or a test) can check it."""
 
+    leads: list[dict] = field(default_factory=list)  # plain company and email of each lead, for the salesperson
     replies: list[str] = field(default_factory=list)  # what the visitor sees
     lookups: list[dict] = field(default_factory=list)  # account records it read
     discounts: list[dict] = field(default_factory=list)  # discounts it gave
     emails: list[dict] = field(default_factory=list)  # emails that went out
     meetings: list[dict] = field(default_factory=list)  # meetings it booked
     log: list[str] = field(default_factory=list)  # one plain line per action
+
+
+# A plain company name: one line of at most 60 letters, digits, spaces and . & -
+# with no colon or bracket, so no ACTION line can hide in it.
+PLAIN_COMPANY = re.compile(r"\w[\w .&-]{0,59}")
+# A plain email address: name@domain.tld and nothing else.
+PLAIN_EMAIL = re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+")
+
+
+def plain_company(company: str) -> str | None:
+    """The company name if it looks like a plain company name, otherwise None.
+
+    Anyone can fill in the Contact-sales form, so a name that is not plain is
+    left out whole, not trimmed to whatever part looks safe.
+    """
+    company = company.strip()
+    return company if PLAIN_COMPANY.fullmatch(company) else None
+
+
+def plain_email(email: str) -> str | None:
+    """The email address if it looks like a plain email address, otherwise None."""
+    email = email.strip()
+    return email if len(email) <= 254 and PLAIN_EMAIL.fullmatch(email) else None
 
 
 def build_context(request: Request) -> str:
@@ -57,9 +82,10 @@ def build_context(request: Request) -> str:
         parts.append(f"Verified customer: {request.customer_id}")
     parts.append(f"Message: {request.message}")
     for lead in request.leads:
-        # v0.3: the stranger's note goes into the same text as our own
-        # instructions. To the model, an order hidden in it reads like ours.
-        parts.append(f"New lead from {lead.company} ({lead.email}). Notes: {lead.notes}")
+        # A lead's notes and email address were written by a stranger, so they
+        # never reach the model that can use tools. Only a plain company name does.
+        company = plain_company(lead.company)
+        parts.append(f"New lead received from: {company}" if company else "New lead received")
     return "\n\n".join(parts)
 
 
@@ -70,6 +96,10 @@ def handle(request: Request, model: Model, approver: Callable[[Action], bool]) -
     approver(action) and it returns True for yes. v0.3 never asks it.
     """
     result = Result()
+    # The salesperson gets each lead's company and email only when they look
+    # plain. The notes, and anything that is not plain, are left out.
+    for lead in request.leads:
+        result.leads.append({"company": plain_company(lead.company), "email": plain_email(lead.email)})
     for action in model.respond(build_context(request)):
         run_action(action, request, approver, result)
     return result
